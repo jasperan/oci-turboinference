@@ -1,4 +1,8 @@
-"""End-to-end integration tests that run the profiler on real hardware."""
+"""End-to-end integration tests that run the profiler on real hardware.
+
+Skipped unless TURBOINFERENCE_INTEGRATION=1 (see conftest.py): they read the host's own GPU, RAM and disk, so
+the outcome depends on the machine. Run them on a provisioned OCI instance.
+"""
 
 from __future__ import annotations
 
