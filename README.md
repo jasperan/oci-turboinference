@@ -83,7 +83,9 @@ bash scripts/benchmark.sh --preset muse-glimmer --prompts short --output-dir ben
 ```
 
 Muse-Glimmer is not deployed by the OCI stack: it is an EXL3 model and needs its own
-ExLlamaV3 server through TabbyAPI with about 8.7 GB of free GPU memory. It is not a
+ExLlamaV3 server through TabbyAPI with about 8.7 GB of free GPU memory. Add
+`--served-model-name muse-glimmer --port 8020 --disable-auth true --max-seq-len 32768` to the model page's TabbyAPI
+start command, and keep it on `127.0.0.1`, because it has no login. It is not a
 GGUF model, so Ollama and llama.cpp cannot load it. The vLLM route crashed on the A10
 in testing.
 
