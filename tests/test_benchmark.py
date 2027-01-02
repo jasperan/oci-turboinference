@@ -1,8 +1,12 @@
 """Unit tests for profiler.benchmark module."""
 
 import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from profiler.benchmark import (
+    MODEL_PRESETS,
     BenchmarkHardwareSnapshot,
     BenchmarkRun,
     ModelInfo,
@@ -10,7 +14,10 @@ from profiler.benchmark import (
     SummaryStats,
     compute_summary,
     format_summary_table,
+    main,
     parse_streaming_chunks,
+    run_benchmark,
+    run_prompt,
 )
 
 
@@ -235,3 +242,252 @@ class TestFormatSummaryTable:
         assert summary.avg_tokens_per_second == 70.0
         assert summary.total_prompts == 2
         assert summary.successful_prompts == 2
+
+
+def _chunk(delta: dict, finish_reason: str | None = None) -> dict:
+    return {"choices": [{"delta": delta, "finish_reason": finish_reason}]}
+
+
+class _FakeServer:
+    """Minimal OpenAI-compatible SSE server for exercising run_prompt/run_benchmark."""
+
+    def __init__(self, chunks: list[dict] | None = None, status: int = 200, body: bytes = b""):
+        self.requests: list[tuple[str, dict]] = []
+        self.chunks = chunks or []
+        self.status = status
+        self.body = body
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                outer.requests.append((self.path, json.loads(raw or b"{}")))
+                if outer.status != 200:
+                    self.send_response(outer.status)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(outer.body)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for chunk in outer.chunks:
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+            def log_message(self, format, *args):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+
+    @property
+    def base_url(self) -> str:
+        host, port = self.httpd.server_address
+        return f"http://{host}:{port}"
+
+
+class TestMuseGlimmerPreset:
+    """Muse-Glimmer is an opt-in benchmark preset with its own request settings."""
+
+    def test_preset_is_preconfigured(self):
+        preset = MODEL_PRESETS["muse-glimmer"]
+        assert preset.base_url == "http://127.0.0.1:8020"
+        assert preset.model == "muse-glimmer"
+        assert preset.max_tokens >= 4096
+        assert preset.timeout_s == 600.0
+        assert preset.reasoning_effort == "low"
+        assert preset.separate_reasoning is True
+
+    def test_preset_sends_settings_and_splits_reasoning(self):
+        chunks = [
+            _chunk({"reasoning_content": "Let me think."}),
+            _chunk({"reasoning_content": " 2+2=4."}),
+            _chunk({"content": "4"}),
+            _chunk({}, "stop"),
+        ]
+        with _FakeServer(chunks) as server:
+            result = run_prompt(
+                server.base_url + "/v1",
+                "short",
+                "What is 2+2?",
+                model="muse-glimmer",
+                max_tokens=4096,
+                timeout_s=600.0,
+                reasoning_effort="low",
+                separate_reasoning=True,
+            )
+
+        assert result.error is None
+        assert result.generation_text == "4"
+        assert result.total_tokens == 1
+        assert result.reasoning_tokens == 2
+        path, payload = server.requests[0]
+        assert path == "/v1/chat/completions"
+        assert payload["model"] == "muse-glimmer"
+        assert payload["max_tokens"] == 4096
+        assert payload["reasoning_effort"] == "low"
+        assert payload["stream"] is True
+        for key in ("temperature", "top_p", "top_k"):
+            assert key not in payload
+
+    def test_length_without_content_is_a_clear_error(self):
+        chunks = [
+            _chunk({"reasoning_content": "thinking"}),
+            _chunk({"reasoning_content": "more thinking"}),
+            _chunk({}, "length"),
+        ]
+        with _FakeServer(chunks) as server:
+            result = run_prompt(
+                server.base_url,
+                "short",
+                "What is 2+2?",
+                model="muse-glimmer",
+                max_tokens=16,
+                reasoning_effort="low",
+                separate_reasoning=True,
+            )
+
+        assert result.total_tokens == 0
+        assert result.generation_text == ""
+        assert result.reasoning_tokens == 2
+        assert result.error is not None
+        assert "finish_reason=length" in result.error
+        assert "max_tokens=16" in result.error
+
+    def test_truncated_answer_is_an_error(self):
+        chunks = [
+            _chunk({"reasoning_content": "thinking"}),
+            _chunk({"content": "4"}),
+            _chunk({}, "length"),
+        ]
+        with _FakeServer(chunks) as server:
+            result = run_prompt(
+                server.base_url,
+                "short",
+                "What is 2+2?",
+                model="muse-glimmer",
+                max_tokens=32,
+                reasoning_effort="low",
+                separate_reasoning=True,
+            )
+
+        assert result.generation_text == "4"
+        assert result.total_tokens == 1
+        assert result.error is not None
+        assert "truncated" in result.error
+        assert "finish_reason=length" in result.error
+
+    def test_default_mode_keeps_existing_reasoning_fallback(self):
+        chunks = [
+            _chunk({"reasoning_content": "hidden"}),
+            _chunk({"content": "answer"}),
+            _chunk({}, "stop"),
+        ]
+        with _FakeServer(chunks) as server:
+            result = run_prompt(server.base_url, "short", "hi", model="some-model")
+
+        assert result.generation_text == "hiddenanswer"
+        assert result.total_tokens == 2
+        assert result.reasoning_tokens == 0
+        assert result.error is None
+        _, payload = server.requests[0]
+        assert payload["max_tokens"] == 1024
+        assert "reasoning_effort" not in payload
+
+    def test_run_benchmark_uses_preset(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(
+            "profiler.benchmark.collect_hardware_info",
+            lambda: BenchmarkHardwareSnapshot(),
+        )
+        monkeypatch.setattr("profiler.benchmark.get_gpu_info", lambda: ("N/A", 0, 0))
+        chunks = [
+            _chunk({"reasoning_content": "thinking"}),
+            _chunk({"content": "4"}),
+            _chunk({}, "stop"),
+        ]
+        with _FakeServer(chunks) as server:
+            run = run_benchmark(
+                server.base_url,
+                ["short"],
+                str(tmp_path),
+                preset=MODEL_PRESETS["muse-glimmer"],
+            )
+
+        assert run.model_info.model_id == "muse-glimmer"
+        _, payload = server.requests[0]
+        assert payload["model"] == "muse-glimmer"
+        assert payload["max_tokens"] == 4096
+        assert payload["reasoning_effort"] == "low"
+        assert run.prompt_results[0].generation_text == "4"
+        assert run.prompt_results[0].reasoning_tokens == 1
+        json_files = list(tmp_path.glob("*.json"))
+        assert len(json_files) == 1
+        saved = json.loads(json_files[0].read_text())
+        assert saved["prompt_results"][0]["reasoning_tokens"] == 1
+        log_text = next(tmp_path.glob("*.log")).read_text()
+        assert "Reasoning tokens: 1" in log_text
+
+
+class TestBenchmarkCli:
+    """CLI resolves the preset without making it the default."""
+
+    def _capture(self, monkeypatch, argv, tmp_path):
+        captured = {}
+
+        def fake_run_benchmark(base_url, prompt_names, output_dir, **kwargs):
+            captured.update(
+                base_url=base_url,
+                prompt_names=prompt_names,
+                output_dir=output_dir,
+                **kwargs,
+            )
+
+        monkeypatch.setattr("profiler.benchmark.run_benchmark", fake_run_benchmark)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["profiler.benchmark", "--prompts", "short", "--output-dir", str(tmp_path), *argv],
+        )
+        main()
+        return captured
+
+    def test_without_preset_defaults_unchanged(self, monkeypatch, tmp_path):
+        captured = self._capture(monkeypatch, [], tmp_path)
+        assert captured["base_url"] == "http://localhost:8080"
+        assert captured["preset"] is None
+        assert captured["max_tokens"] is None
+
+    def test_preset_selects_its_server(self, monkeypatch, tmp_path):
+        captured = self._capture(monkeypatch, ["--preset", "muse-glimmer"], tmp_path)
+        assert captured["base_url"] == "http://127.0.0.1:8020"
+        assert captured["preset"] is MODEL_PRESETS["muse-glimmer"]
+
+    def test_base_url_overrides_preset_and_accepts_v1(self, monkeypatch, tmp_path):
+        captured = self._capture(
+            monkeypatch,
+            ["--preset", "muse-glimmer", "--base-url", "http://127.0.0.1:9999/v1"],
+            tmp_path,
+        )
+        assert captured["base_url"] == "http://127.0.0.1:9999"
+
+    def test_port_and_max_tokens_overrides(self, monkeypatch, tmp_path):
+        captured = self._capture(
+            monkeypatch,
+            ["--preset", "muse-glimmer", "--port", "9000", "--max-tokens", "64"],
+            tmp_path,
+        )
+        assert captured["base_url"] == "http://localhost:9000"
+        assert captured["max_tokens"] == 64

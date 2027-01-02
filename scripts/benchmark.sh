@@ -3,7 +3,10 @@ set -eo pipefail
 LOG_PREFIX="[benchmark]"
 
 # Defaults
-PORT="${PORT:-8080}"
+PORT="${PORT:-}"
+PRESET=""
+BASE_URL_ARG=""
+MAX_TOKENS=""
 PROMPTS="short,medium,long,context"
 OUTPUT_DIR="benchmarks"
 
@@ -12,6 +15,18 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --port)
             PORT="$2"
+            shift 2
+            ;;
+        --preset)
+            PRESET="$2"
+            shift 2
+            ;;
+        --base-url)
+            BASE_URL_ARG="$2"
+            shift 2
+            ;;
+        --max-tokens)
+            MAX_TOKENS="$2"
             shift 2
             ;;
         --prompts)
@@ -24,13 +39,30 @@ while [[ $# -gt 0 ]]; do
             ;;
         *)
             echo "$LOG_PREFIX Unknown arg: $1"
-            echo "Usage: $0 [--port 8080] [--prompts short,medium,long,context] [--output-dir benchmarks/]"
+            echo "Usage: $0 [--port 8080] [--preset muse-glimmer] [--base-url URL] [--max-tokens N] [--prompts short,medium,long,context] [--output-dir benchmarks/]"
             exit 1
             ;;
     esac
 done
 
-BASE_URL="http://localhost:${PORT}"
+if [ -n "$BASE_URL_ARG" ]; then
+    BASE_URL="${BASE_URL_ARG%/}"
+    BASE_URL="${BASE_URL%/v1}"
+elif [ -n "$PORT" ]; then
+    BASE_URL="http://localhost:${PORT}"
+elif [ -n "$PRESET" ]; then
+    case "$PRESET" in
+        muse-glimmer)
+            BASE_URL="http://127.0.0.1:8020"
+            ;;
+        *)
+            echo "$LOG_PREFIX Unknown preset: $PRESET"
+            exit 1
+            ;;
+    esac
+else
+    BASE_URL="http://localhost:8080"
+fi
 
 echo "$LOG_PREFIX Checking inference server at ${BASE_URL}..."
 
@@ -59,10 +91,21 @@ fi
 echo "$LOG_PREFIX Running benchmark suite (prompts: $PROMPTS)..."
 echo ""
 
-python3 -m profiler.benchmark \
-    --port "$PORT" \
-    --prompts "$PROMPTS" \
-    --output-dir "$OUTPUT_DIR"
+ARGS=(--prompts "$PROMPTS" --output-dir "$OUTPUT_DIR")
+if [ -n "$PRESET" ]; then
+    ARGS+=(--preset "$PRESET")
+fi
+if [ -n "$BASE_URL_ARG" ]; then
+    ARGS+=(--base-url "$BASE_URL_ARG")
+fi
+if [ -n "$PORT" ]; then
+    ARGS+=(--port "$PORT")
+fi
+if [ -n "$MAX_TOKENS" ]; then
+    ARGS+=(--max-tokens "$MAX_TOKENS")
+fi
+
+python3 -m profiler.benchmark "${ARGS[@]}"
 
 EXIT_CODE=$?
 

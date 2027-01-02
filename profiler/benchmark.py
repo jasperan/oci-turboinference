@@ -43,6 +43,30 @@ class ModelInfo:
     backend: str = ""
 
 
+@dataclass(frozen=True)
+class ModelPreset:
+    """Preconfigured local model server for the benchmark client."""
+
+    base_url: str
+    model: str
+    max_tokens: int
+    timeout_s: float
+    reasoning_effort: Optional[str] = None
+    separate_reasoning: bool = False
+
+
+MODEL_PRESETS: dict[str, ModelPreset] = {
+    "muse-glimmer": ModelPreset(
+        base_url="http://127.0.0.1:8020",
+        model="muse-glimmer",
+        max_tokens=4096,
+        timeout_s=600.0,
+        reasoning_effort="low",
+        separate_reasoning=True,
+    ),
+}
+
+
 @dataclass
 class PromptResult:
     prompt_name: str = ""
@@ -53,6 +77,7 @@ class PromptResult:
     wall_clock_s: float = 0.0
     prompt_eval_time_ms: Optional[float] = None
     generation_text: str = ""
+    reasoning_tokens: int = 0
     error: Optional[str] = None
 
     def to_dict(self) -> dict:
@@ -200,11 +225,19 @@ def collect_hardware_info() -> BenchmarkHardwareSnapshot:
 # Model info
 # ---------------------------------------------------------------------------
 
+def normalize_base_url(base_url: str) -> str:
+    """Return the server origin; callers append /v1/... themselves."""
+    url = base_url.rstrip("/")
+    if url.endswith("/v1"):
+        url = url[: -len("/v1")]
+    return url
+
+
 def fetch_model_info(base_url: str) -> ModelInfo:
     """Query /v1/models to get model name and details."""
     info = ModelInfo()
     try:
-        resp = httpx.get(f"{base_url}/v1/models", timeout=10)
+        resp = httpx.get(f"{normalize_base_url(base_url)}/v1/models", timeout=10)
         resp.raise_for_status()
         data = resp.json()
         models = data.get("data", [])
@@ -219,7 +252,7 @@ def fetch_model_info(base_url: str) -> ModelInfo:
 # Streaming benchmark
 # ---------------------------------------------------------------------------
 
-def _iter_sse_chunks(lines):
+def _iter_sse_chunks(lines, *, separate_reasoning: bool = False):
     """Parse an SSE line stream, yielding ``(content, chunk)`` per data line.
 
     ``content`` is the delta text for the chunk (``""`` when the chunk has no
@@ -227,6 +260,9 @@ def _iter_sse_chunks(lines):
     heartbeats, and malformed JSON are skipped; iteration stops at ``[DONE]``.
     This is the single SSE parser shared by ``run_prompt`` and
     ``parse_streaming_chunks`` so tests exercise the production path.
+
+    With ``separate_reasoning`` the ``reasoning_content`` delta is left out of
+    ``content``, so thinking tokens are not counted as the answer.
     """
     for line in lines:
         if not line.startswith("data: "):
@@ -242,7 +278,10 @@ def _iter_sse_chunks(lines):
         if not choices:
             continue
         delta = choices[0].get("delta", {})
-        content = delta.get("content", "") or delta.get("reasoning_content", "")
+        if separate_reasoning:
+            content = delta.get("content") or ""
+        else:
+            content = delta.get("content", "") or delta.get("reasoning_content", "")
         yield content, chunk
 
 
@@ -251,6 +290,11 @@ def run_prompt(
     prompt_name: str,
     prompt_text: str,
     model: str = "",
+    *,
+    max_tokens: int = 1024,
+    timeout_s: float = 120.0,
+    reasoning_effort: Optional[str] = None,
+    separate_reasoning: bool = False,
 ) -> PromptResult:
     """Send a chat completion with streaming and measure TTFT + throughput."""
     result = PromptResult(prompt_name=prompt_name, prompt_text=prompt_text)
@@ -258,22 +302,35 @@ def run_prompt(
     payload = {
         "messages": [{"role": "user", "content": prompt_text}],
         "stream": True,
-        "max_tokens": 1024,
+        "max_tokens": max_tokens,
     }
     if model:
         payload["model"] = model
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
 
-    url = f"{base_url}/v1/chat/completions"
+    url = f"{normalize_base_url(base_url)}/v1/chat/completions"
     token_count = 0
+    reasoning_tokens = 0
+    finish_reason: Optional[str] = None
     chunks_text: list[str] = []
     first_token_time: Optional[float] = None
 
     try:
         start = time.perf_counter()
-        with httpx.Client(timeout=120) as client:
+        with httpx.Client(timeout=timeout_s) as client:
             with client.stream("POST", url, json=payload) as stream:
                 stream.raise_for_status()
-                for content, chunk in _iter_sse_chunks(stream.iter_lines()):
+                for content, chunk in _iter_sse_chunks(
+                    stream.iter_lines(), separate_reasoning=separate_reasoning
+                ):
+                    choice = chunk["choices"][0]
+                    if separate_reasoning:
+                        delta = choice.get("delta", {})
+                        if delta.get("reasoning_content"):
+                            reasoning_tokens += 1
+                    if choice.get("finish_reason"):
+                        finish_reason = choice["finish_reason"]
                     if content:
                         if first_token_time is None:
                             first_token_time = time.perf_counter()
@@ -291,6 +348,7 @@ def run_prompt(
         wall_clock = end - start
 
         result.total_tokens = token_count
+        result.reasoning_tokens = reasoning_tokens
         result.wall_clock_s = round(wall_clock, 3)
         result.generation_text = "".join(chunks_text)
 
@@ -299,6 +357,22 @@ def run_prompt(
 
         if wall_clock > 0 and token_count > 0:
             result.tokens_per_second = round(token_count / wall_clock, 1)
+
+        if separate_reasoning:
+            if finish_reason == "length":
+                if token_count == 0:
+                    result.error = (
+                        f"no final answer within max_tokens={max_tokens}: the model "
+                        "used the whole budget thinking (finish_reason=length); "
+                        "raise --max-tokens"
+                    )
+                else:
+                    result.error = (
+                        f"answer truncated at max_tokens={max_tokens} "
+                        "(finish_reason=length); raise --max-tokens"
+                    )
+            elif token_count == 0:
+                result.error = f"no final answer (finish_reason={finish_reason or 'none'})"
 
     except Exception as exc:
         result.error = str(exc)
@@ -409,6 +483,8 @@ def write_results(run: BenchmarkRun, output_dir: str) -> tuple[str, str]:
     for r in run.prompt_results:
         log_lines.append(f"--- {r.prompt_name} ---")
         log_lines.append(f"Prompt: {r.prompt_text[:120]}...")
+        if r.reasoning_tokens:
+            log_lines.append(f"Reasoning tokens: {r.reasoning_tokens}")
         if r.error:
             log_lines.append(f"Error: {r.error}")
         else:
@@ -430,6 +506,9 @@ def run_benchmark(
     base_url: str,
     prompt_names: list[str],
     output_dir: str,
+    *,
+    preset: Optional[ModelPreset] = None,
+    max_tokens: Optional[int] = None,
 ) -> BenchmarkRun:
     """Execute the full benchmark suite and return results."""
     now = datetime.now(timezone.utc)
@@ -438,10 +517,20 @@ def run_benchmark(
     print("[benchmark] Collecting hardware info...")
     run.hardware_info = collect_hardware_info()
 
-    print(f"[benchmark] Fetching model info from {base_url}...")
-    run.model_info = fetch_model_info(base_url)
+    if preset is not None:
+        run.model_info = ModelInfo(model_id=preset.model)
+    else:
+        print(f"[benchmark] Fetching model info from {base_url}...")
+        run.model_info = fetch_model_info(base_url)
     model_name = run.model_info.model_id
     print(f"[benchmark] Model: {model_name}")
+
+    token_budget = max_tokens
+    if token_budget is None:
+        token_budget = preset.max_tokens if preset is not None else 1024
+    timeout_s = preset.timeout_s if preset is not None else 120.0
+    reasoning_effort = preset.reasoning_effort if preset is not None else None
+    separate_reasoning = preset.separate_reasoning if preset is not None else False
 
     prompts_to_run = {
         k: v for k, v in STANDARD_PROMPTS.items() if k in prompt_names
@@ -451,7 +540,16 @@ def run_benchmark(
 
     for name, text in prompts_to_run.items():
         print(f"[benchmark] Running '{name}' prompt...")
-        result = run_prompt(base_url, name, text, model=model_name)
+        result = run_prompt(
+            base_url,
+            name,
+            text,
+            model=model_name,
+            max_tokens=token_budget,
+            timeout_s=timeout_s,
+            reasoning_effort=reasoning_effort,
+            separate_reasoning=separate_reasoning,
+        )
         run.prompt_results.append(result)
         if result.error:
             print(f"[benchmark]   FAIL: {result.error}")
@@ -485,7 +583,21 @@ def run_benchmark(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark an inference server")
     parser.add_argument(
-        "--port", type=int, default=8080, help="Inference server port (default: 8080)"
+        "--preset",
+        type=str,
+        choices=sorted(MODEL_PRESETS),
+        default=None,
+        help=(
+            "Use a preconfigured model server. muse-glimmer: local EXL3 server at "
+            "http://127.0.0.1:8020 (model muse-glimmer, 600 s timeout, "
+            "max_tokens 4096, reasoning_effort low)"
+        ),
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Inference server port (default: 8080, or the preset's server)",
     )
     parser.add_argument(
         "--base-url",
@@ -505,9 +617,26 @@ def main() -> None:
         default="benchmarks",
         help="Output directory for results (default: benchmarks/)",
     )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="Cap on generated tokens (default: 1024, or the preset's budget)",
+    )
     args = parser.parse_args()
 
-    base_url = args.base_url or f"http://localhost:{args.port}"
+    if args.max_tokens is not None and args.max_tokens < 1:
+        parser.error("--max-tokens must be at least 1")
+
+    preset = MODEL_PRESETS[args.preset] if args.preset else None
+    if args.base_url:
+        base_url = normalize_base_url(args.base_url)
+    elif args.port is not None:
+        base_url = f"http://localhost:{args.port}"
+    elif preset is not None:
+        base_url = preset.base_url
+    else:
+        base_url = "http://localhost:8080"
     prompt_names = [p.strip() for p in args.prompts.split(",") if p.strip()]
 
     unknown = [n for n in prompt_names if n not in STANDARD_PROMPTS]
@@ -518,7 +647,13 @@ def main() -> None:
             f"Valid names are: {valid}"
         )
 
-    run_benchmark(base_url, prompt_names, args.output_dir)
+    run_benchmark(
+        base_url,
+        prompt_names,
+        args.output_dir,
+        preset=preset,
+        max_tokens=args.max_tokens,
+    )
 
 
 if __name__ == "__main__":

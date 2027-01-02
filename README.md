@@ -55,6 +55,40 @@ The profiler runs in 3 steps:
 
 The output is a single `InferenceConfig` that tells `start-inference.sh` exactly which backend to launch and how.
 
+## Benchmarking
+
+`profiler/benchmark.py` benchmarks any OpenAI-compatible server on `--base-url` (or `--port`) and writes JSON and text logs:
+
+```bash
+uv run python -m profiler.benchmark --base-url http://localhost:8080 --prompts short
+# or through the wrapper
+bash scripts/benchmark.sh --base-url http://localhost:8080 --prompts short
+```
+
+### Muse-Glimmer preset
+
+`--preset muse-glimmer` points the benchmark client at a locally served
+[Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR](https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR)
+model on `http://127.0.0.1:8020` (model name `muse-glimmer`, 600 s timeout,
+`max_tokens` 4096, `reasoning_effort: "low"`). Override the URL with `--base-url` or
+the token budget with `--max-tokens`.
+
+The preset counts `reasoning_content` separately from the answer in `content`, so
+thinking is not reported as generated answer text. If the model uses the whole token
+budget thinking, the run records a clear error instead of an empty answer.
+
+```bash
+uv run python -m profiler.benchmark --preset muse-glimmer --prompts short --output-dir benchmarks
+bash scripts/benchmark.sh --preset muse-glimmer --prompts short --output-dir benchmarks
+```
+
+Muse-Glimmer is not deployed by the OCI stack: it is an EXL3 model and needs its own
+ExLlamaV3 server through TabbyAPI with about 8.7 GB of free GPU memory. Add
+`--served-model-name muse-glimmer --port 8020 --disable-auth true --max-seq-len 32768` to the model page's TabbyAPI
+start command, and keep it on `127.0.0.1`, because it has no login. It is not a
+GGUF model, so Ollama and llama.cpp cannot load it. The vLLM route crashed on the A10
+in testing.
+
 ## Pi Coding Agent
 
 The setup script installs [Pi](https://github.com/jasperan/pi) automatically (disable with `INSTALL_PI=false`). Once provisioned, SSH in and run:
